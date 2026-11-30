@@ -1,0 +1,6 @@
+[package]
+name = "picosched-json"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

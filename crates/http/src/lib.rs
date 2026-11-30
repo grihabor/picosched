@@ -1,0 +1,152 @@
+//! Minimal synchronous HTTP/1.1 server over a Unix domain socket.
+//!
+//! The accept loop and socket handling are hand-rolled; request parsing
+//! is delegated to the `httparse` crate. One thread per connection.
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::thread;
+
+/// A parsed HTTP request we care about.
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+/// A response to write back.
+pub struct Response {
+    pub status: u16,
+    pub reason: &'static str,
+    pub body: String,
+}
+
+impl Response {
+    pub fn json(status: u16, reason: &'static str, body: String) -> Self {
+        Response {
+            status,
+            reason,
+            body,
+        }
+    }
+}
+
+/// Start the accept loop. `handler` is invoked for every request and must
+/// be `Send + Sync` so it can be shared across connection threads.
+pub fn serve<H>(listener: UnixListener, handler: H) -> !
+where
+    H: Fn(&Request) -> Response + Send + Sync + 'static,
+{
+    let handler = std::sync::Arc::new(handler);
+    loop {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    if let Err(e) = handle_connection(stream, &*handler) {
+                        eprintln!("picosched: connection error: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("picosched: accept error: {e}"),
+        }
+    }
+}
+
+fn handle_connection<H>(mut stream: UnixStream, handler: &H) -> std::io::Result<()>
+where
+    H: Fn(&Request) -> Response,
+{
+    let request = match read_request(&mut stream)? {
+        Some(req) => req,
+        None => {
+            // Malformed request: send 400 and close.
+            write_response(
+                &mut stream,
+                &Response::json(400, "Bad Request", "{\"error\":\"bad request\"}".into()),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let response = handler(&request);
+    write_response(&mut stream, &response)
+}
+
+/// Read headers until CRLFCRLF, then read the body based on Content-Length.
+fn read_request(stream: &mut UnixStream) -> std::io::Result<Option<Request>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    // Read until we have the full header block.
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            // Connection closed before full headers.
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        // Guard against unbounded header growth.
+        if buf.len() > 64 * 1024 {
+            return Ok(None);
+        }
+    };
+
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers);
+    let parsed = match req.parse(&buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Ok(None),
+    };
+
+    let method = match req.method {
+        Some(m) => m.to_string(),
+        None => return Ok(None),
+    };
+    let path = match req.path {
+        Some(p) => p.to_string(),
+        None => return Ok(None),
+    };
+
+    let content_length = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    // `parsed` == `header_end`; body is whatever follows.
+    debug_assert_eq!(parsed, header_end);
+    let mut body = buf[parsed..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(Request { method, path, body }))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn write_response(stream: &mut UnixStream, resp: &Response) -> std::io::Result<()> {
+    let body = resp.body.as_bytes();
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.reason,
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}

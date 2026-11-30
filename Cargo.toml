@@ -1,6 +1,11 @@
-[package]
-name = "picosched"
+[workspace]
+resolver = "3"
+members = [
+    "crates/json",
+    "crates/http",
+    "crates/scheduler",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-[dependencies]
