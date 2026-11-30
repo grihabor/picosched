@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
 use exec::Stream;
-use picosched_http::{self as http, Request, Response};
+use picosched_http::{self as http, Reply, Request, Response};
 use picosched_json as json;
 use store::{Job, Store};
 use uuid::Uuid;
@@ -60,22 +60,33 @@ fn main() {
     http::serve(listener, move |req| route(&app, req));
 }
 
-fn route(app: &App, req: &Request) -> Response {
-    let path = req.path.split('?').next().unwrap_or(&req.path);
+fn route(app: &App, req: &Request) -> Reply {
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (req.path.as_str(), ""),
+    };
     match (req.method.as_str(), path) {
-        ("POST", "/jobs") => submit_job(app, req),
-        ("GET", "/jobs") => list_jobs(app),
+        ("POST", "/jobs") => submit_job(app, req).into(),
+        ("GET", "/jobs") => list_jobs(app).into(),
         ("GET", p) if p.starts_with("/jobs/") => {
             let rest = &p["/jobs/".len()..];
             match rest.split_once('/') {
-                None => get_job(app, rest),
-                Some((id, "stdout")) => get_output(app, id, Stream::Stdout),
-                Some((id, "stderr")) => get_output(app, id, Stream::Stderr),
-                Some(_) => error(404, "Not Found", "not found"),
+                None => get_job(app, rest).into(),
+                Some((id, "stdout")) => output_reply(app, id, Stream::Stdout, wants_follow(query)),
+                Some((id, "stderr")) => output_reply(app, id, Stream::Stderr, wants_follow(query)),
+                Some(_) => error(404, "Not Found", "not found").into(),
             }
         }
-        _ => error(404, "Not Found", "not found"),
+        _ => error(404, "Not Found", "not found").into(),
     }
+}
+
+/// True if the query string requests following, e.g. `?follow`, `?follow=1`.
+fn wants_follow(query: &str) -> bool {
+    query.split('&').any(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        k == "follow" && v != "0" && v != "false"
+    })
 }
 
 fn submit_job(app: &App, req: &Request) -> Response {
@@ -118,18 +129,30 @@ fn get_job(app: &App, id: &str) -> Response {
     }
 }
 
-fn get_output(app: &App, id: &str, stream: Stream) -> Response {
+fn output_reply(app: &App, id: &str, stream: Stream, follow: bool) -> Reply {
     // Verify the job exists first: returns 404 for unknown ids and ensures we
     // only ever read files for server-generated ids (no path traversal).
     match app.store.get_job(id) {
         Ok(Some(_)) => {}
-        Ok(None) => return error(404, "Not Found", "job not found"),
-        Err(e) => return error(500, "Internal Server Error", &format!("storage error: {e}")),
+        Ok(None) => return error(404, "Not Found", "job not found").into(),
+        Err(e) => {
+            return error(500, "Internal Server Error", &format!("storage error: {e}")).into();
+        }
+    }
+
+    if follow {
+        // Stream newly appended output until the job finishes.
+        let store = app.store.clone();
+        let storage_dir = app.storage_dir.clone();
+        let id = id.to_string();
+        return Reply::Stream(Box::new(move |w| {
+            exec::stream_output(&store, &storage_dir, &id, stream, w)
+        }));
     }
 
     match exec::read_output(&app.storage_dir, id, stream) {
-        Ok(bytes) => Response::text(200, "OK", bytes),
-        Err(e) => error(500, "Internal Server Error", &format!("io error: {e}")),
+        Ok(bytes) => Response::text(200, "OK", bytes).into(),
+        Err(e) => error(500, "Internal Server Error", &format!("io error: {e}")).into(),
     }
 }
 

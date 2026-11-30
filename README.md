@@ -44,6 +44,11 @@ PICOSCHED_SOCKET=/run/picosched.sock PICOSCHED_DB=/var/lib/picosched.redb \
 Each job's output is written to `<PICOSCHED_STORAGE>/<id>.stdout` and
 `<id>.stderr` as it runs.
 
+Commands run with their `stdout` attached to a pseudo-terminal, so interactive
+tools detect a TTY and emit their live, carriage-return-updated output. Those
+bytes are captured verbatim, which means the `?follow` endpoint below renders
+in place on the client's terminal. `stderr` keeps its own plain file.
+
 ## API
 
 The server speaks HTTP over the Unix socket. The examples below use
@@ -120,6 +125,22 @@ hello
 
 Returns `404` if the id is unknown, and an empty body if nothing has been
 written yet.
+
+### Follow job output (streaming)
+
+Add `?follow` (or `?follow=1`) to the `stdout`/`stderr` endpoint to stream output
+as it is produced, like `tail -f`. The connection stays open and emits newly
+appended bytes until the job reaches a terminal status, then closes. Use
+`curl --no-buffer` so output is shown incrementally:
+
+```sh
+curl --no-buffer --unix-socket /tmp/picosched.sock \
+  "http://localhost/jobs/a38d8c15-33fb-42d1-bd00-4210ace78f7d/stdout?follow"
+```
+
+Because jobs run under a pseudo-terminal (see above), a command's live
+carriage-return progress line is forwarded verbatim and updates in place in your
+terminal.
 
 ## Job statuses
 

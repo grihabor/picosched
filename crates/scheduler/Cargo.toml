@@ -12,3 +12,4 @@ picosched-json = { path = "../json" }
 picosched-http = { path = "../http" }
 redb = "5.0.0"
 uuid = { version = "1.29.3", features = ["v4"] }
+libc = "0.2"

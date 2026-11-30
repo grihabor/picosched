@@ -46,11 +46,28 @@ impl Response {
     }
 }
 
+/// A streaming body: a closure handed the raw connection writer, free to keep
+/// writing (and flushing) for as long as it likes before returning.
+pub type StreamBody = Box<dyn FnOnce(&mut dyn Write) -> std::io::Result<()> + Send>;
+
+/// What a handler produces: either a fully-buffered response or a stream that
+/// is written incrementally until the handler decides to stop.
+pub enum Reply {
+    Buffered(Response),
+    Stream(StreamBody),
+}
+
+impl From<Response> for Reply {
+    fn from(r: Response) -> Self {
+        Reply::Buffered(r)
+    }
+}
+
 /// Start the accept loop. `handler` is invoked for every request and must
 /// be `Send + Sync` so it can be shared across connection threads.
 pub fn serve<H>(listener: UnixListener, handler: H) -> !
 where
-    H: Fn(&Request) -> Response + Send + Sync + 'static,
+    H: Fn(&Request) -> Reply + Send + Sync + 'static,
 {
     let handler = std::sync::Arc::new(handler);
     loop {
@@ -70,7 +87,7 @@ where
 
 fn handle_connection<H>(mut stream: UnixStream, handler: &H) -> std::io::Result<()>
 where
-    H: Fn(&Request) -> Response,
+    H: Fn(&Request) -> Reply,
 {
     let request = match read_request(&mut stream)? {
         Some(req) => req,
@@ -84,8 +101,22 @@ where
         }
     };
 
-    let response = handler(&request);
-    write_response(&mut stream, &response)
+    match handler(&request) {
+        Reply::Buffered(response) => write_response(&mut stream, &response),
+        Reply::Stream(body) => write_stream(&mut stream, body),
+    }
+}
+
+/// Stream a response with no Content-Length: send the head, then let the body
+/// closure write bytes until it finishes, and close the connection (HTTP/1.0
+/// style framing, which `curl --no-buffer` consumes incrementally).
+fn write_stream(stream: &mut UnixStream, body: StreamBody) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/plain; charset=utf-8\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+    body(stream)
 }
 
 /// Read headers until CRLFCRLF, then read the body based on Content-Length.
