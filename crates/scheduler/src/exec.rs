@@ -136,28 +136,32 @@ pub fn spawn(store: Store, storage_dir: PathBuf, id: String, command: String) {
     });
 }
 
-/// Run the command with stdout attached to a pseudo-terminal, copying the pty output into the job's
-/// stdout file. Running under a tty makes interactive tools emit their live single-line output,
-/// which we capture verbatim so clients can follow it. stderr keeps its own plain file.
+/// Run the command with stdout and stderr each attached to their own
+/// pseudo-terminal, copying each pty's output into the matching job file.
+/// Running under a tty makes interactive tools emit their live single-line
+/// output, which we capture verbatim so clients can follow it. The two streams
+/// use separate ptys so their bytes stay in separate files.
 fn run(storage_dir: &Path, id: &str, command: &str) -> std::io::Result<std::process::ExitStatus> {
-    let mut stdout_file = File::create(output_path(storage_dir, id, Stream::Stdout))?;
+    let stdout_file = File::create(output_path(storage_dir, id, Stream::Stdout))?;
     let stderr_file = File::create(output_path(storage_dir, id, Stream::Stderr))?;
 
-    let pty = Pty::open()?;
+    let pty_out = Pty::open()?;
+    let pty_err = Pty::open()?;
 
-    // The child's stdout is the pty slave. Stdio takes ownership of the fd and
-    // closes the parent's copy after spawn; we dup so our Pty keeps its own.
-    let slave_for_child = pty.slave_stdio()?;
+    // The child's stdout/stderr are the pty slaves. Stdio takes ownership of the
+    // fd and closes the parent's copy after spawn; we dup so our Pty keeps its own.
+    let child_stdout = pty_out.slave_stdio()?;
+    let child_stderr = pty_err.slave_stdio()?;
 
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())
-        .stdout(slave_for_child)
-        .stderr(Stdio::from(stderr_file));
+        .stdout(child_stdout)
+        .stderr(child_stderr);
 
-    // Start a new session so the pty is a controlling terminal for the child;
-    // some tools check this before enabling their interactive output.
+    // Start a new session so the ptys are terminals for the child; some tools
+    // check this before enabling their interactive output.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -169,26 +173,36 @@ fn run(storage_dir: &Path, id: &str, command: &str) -> std::io::Result<std::proc
 
     let mut child = cmd.spawn()?;
 
-    // Close our copy of the slave so the parent holds only the master.
-    pty.close_slave();
+    // Close our copies of the slaves so the parent holds only the masters.
+    pty_out.close_slave();
+    pty_err.close_slave();
 
-    // Copy pty output -> stdout file. The master is made non-blocking and driven
-    // with poll(): a closed slave does not always surface as a clean EOF/EIO on
-    // the master, so instead of relying on that we treat child exit (observed via
-    // try_wait) as the authoritative end, draining any buffered output first.
-    let mut master = pty.into_master_file();
-    let master_fd = master.as_raw_fd();
-    set_nonblocking(master_fd)?;
+    // Copy each pty's output -> its file. The masters are made non-blocking and
+    // driven with poll(): a closed slave does not always surface as a clean
+    // EOF/EIO on the master, so instead of relying on that we treat child exit
+    // (observed via try_wait) as the authoritative end, draining buffered output
+    // from both masters first.
+    let mut pumps = [
+        Pump::new(pty_out.into_master_file(), stdout_file)?,
+        Pump::new(pty_err.into_master_file(), stderr_file)?,
+    ];
     let mut buf = [0u8; 4096];
 
     loop {
-        // Block up to 100ms for readable data (or until interrupted).
-        let mut pfd = libc::pollfd {
-            fd: master_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let pr = unsafe { libc::poll(&mut pfd, 1, 100) };
+        // Block up to 100ms for readable data on either master (or until interrupted).
+        let mut pfds = [
+            libc::pollfd {
+                fd: pumps[0].master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pumps[1].master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
         if pr < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -197,13 +211,34 @@ fn run(storage_dir: &Path, id: &str, command: &str) -> std::io::Result<std::proc
             return Err(e);
         }
 
-        drain_master(&mut master, &mut stdout_file, &mut buf)?;
+        for pump in &mut pumps {
+            pump.drain(&mut buf)?;
+        }
 
         if let Some(status) = child.try_wait()? {
-            // Child has exited; flush whatever remains in the pty buffer.
-            drain_master(&mut master, &mut stdout_file, &mut buf)?;
+            // Child has exited; flush whatever remains in the pty buffers.
+            for pump in &mut pumps {
+                pump.drain(&mut buf)?;
+            }
             return Ok(status);
         }
+    }
+}
+
+/// Pairs a (non-blocking) pty master with the file its output is copied into.
+struct Pump {
+    master: File,
+    out: File,
+}
+
+impl Pump {
+    fn new(master: File, out: File) -> std::io::Result<Self> {
+        set_nonblocking(master.as_raw_fd())?;
+        Ok(Pump { master, out })
+    }
+
+    fn drain(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        drain_master(&mut self.master, &mut self.out, buf)
     }
 }
 

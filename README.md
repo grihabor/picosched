@@ -44,10 +44,11 @@ PICOSCHED_SOCKET=/run/picosched.sock PICOSCHED_DB=/var/lib/picosched.redb \
 Each job's output is written to `<PICOSCHED_STORAGE>/<id>.stdout` and
 `<id>.stderr` as it runs.
 
-Commands run with their `stdout` attached to a pseudo-terminal, so interactive
-tools detect a TTY and emit their live, carriage-return-updated output. Those
-bytes are captured verbatim, which means the `?follow` endpoint below renders
-in place on the client's terminal. `stderr` keeps its own plain file.
+Commands run with their `stdout` and `stderr` each attached to its own
+pseudo-terminal, so interactive tools detect a TTY and emit their live,
+carriage-return-updated output. Those bytes are captured verbatim, which means
+the `?follow` endpoint below renders in place on the client's terminal. The two
+streams use separate ptys, so their output stays in separate files.
 
 ## API
 
