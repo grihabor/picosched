@@ -1,9 +1,7 @@
 # picosched
 
-A tiny job scheduler server. It listens on a Unix domain socket, exposes a small
-HTTP REST API to submit and query jobs, runs each submitted bash command, and
-persists everything in an embedded [redb](https://github.com/cberner/redb)
-database.
+A tiny job scheduler server. It listens on a Unix domain socket and exposes a
+small HTTP REST API to submit, query, and follow the output of bash commands.
 
 ## Build
 
@@ -32,7 +30,7 @@ Both paths are configurable via environment variables:
 | Variable            | Default                 | Description                                   |
 | ------------------- | ----------------------- | --------------------------------------------- |
 | `PICOSCHED_SOCKET`  | `/tmp/picosched.sock`   | Unix socket the server listens on             |
-| `PICOSCHED_DB`      | `picosched.redb`        | Path to the redb database file                |
+| `PICOSCHED_DB`      | `picosched.redb`        | Path to the database file                     |
 | `PICOSCHED_STORAGE` | `storage`               | Directory holding per-job stdout/stderr files |
 
 ```sh
@@ -41,14 +39,8 @@ PICOSCHED_SOCKET=/run/picosched.sock PICOSCHED_DB=/var/lib/picosched.redb \
   ./target/release/picosched
 ```
 
-Each job's output is written to `<PICOSCHED_STORAGE>/<id>.stdout` and
-`<id>.stderr` as it runs.
-
-Commands run with their `stdout` and `stderr` each attached to its own
-pseudo-terminal, so interactive tools detect a TTY and emit their live,
-carriage-return-updated output. Those bytes are captured verbatim, which means
-the `?follow` endpoint below renders in place on the client's terminal. The two
-streams use separate ptys, so their output stays in separate files.
+Interactive tools detect a TTY and emit their live, carriage-return-updated
+output, which the `?follow` endpoint below renders in place on your terminal.
 
 ## API
 
@@ -130,18 +122,40 @@ written yet.
 ### Follow job output (streaming)
 
 Add `?follow` (or `?follow=1`) to the `stdout`/`stderr` endpoint to stream output
-as it is produced, like `tail -f`. The connection stays open and emits newly
-appended bytes until the job reaches a terminal status, then closes. Use
-`curl --no-buffer` so output is shown incrementally:
+as it is produced, like `tail -f`. The connection stays open until the job
+reaches a terminal status, then closes. Use `curl --no-buffer` so output is shown
+incrementally:
 
 ```sh
 curl --no-buffer --unix-socket /tmp/picosched.sock \
   "http://localhost/jobs/a38d8c15-33fb-42d1-bd00-4210ace78f7d/stdout?follow"
 ```
 
-Because jobs run under a pseudo-terminal (see above), a command's live
-carriage-return progress line is forwarded verbatim and updates in place in your
-terminal.
+A command's live carriage-return progress line updates in place in your terminal.
+
+#### Example: a live `tqdm` progress bar
+
+Submit a job that renders a [`tqdm`](https://github.com/tqdm/tqdm) progress bar.
+`uv run --with tqdm` pulls in the dependency on the fly, so nothing needs to be
+installed first. The script below submits the job, extracts the returned id, then
+follows `stderr` (where `tqdm` writes its bar) to watch it update in place:
+
+```sh
+SOCK=/tmp/picosched.sock
+id=$(curl -s --unix-socket "$SOCK" -X POST http://localhost/jobs \
+  -d '{"command":"uv run --with tqdm python -c \"import time\nfrom tqdm import tqdm\nfor _ in tqdm(range(100)):\n    time.sleep(0.05)\""}' \
+  | jq -r .id)
+
+curl --no-buffer -s --unix-socket "$SOCK" \
+  "http://localhost/jobs/$id/stderr?follow"
+```
+
+```
+ 42%|████████████▌                 | 42/100 [00:02<00:02, 19.98it/s]
+```
+
+The bar advances on a single line, just as it would if you ran the command in
+your own terminal.
 
 ## Job statuses
 
@@ -156,5 +170,4 @@ A job moves through the following statuses:
 | `failed (signal)`  | Command was terminated by a signal              |
 | `failed (spawn error: ...)` | Command could not be started           |
 
-Jobs are stored durably, so statuses survive a server restart (a job that was
-still `running` when the server stopped will remain in that state).
+Jobs are stored durably, so statuses survive a server restart.
