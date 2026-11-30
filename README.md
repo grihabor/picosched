@@ -1,0 +1,112 @@
+# picosched
+
+A tiny job scheduler server. It listens on a Unix domain socket, exposes a small
+HTTP REST API to submit and query jobs, runs each submitted bash command, and
+persists everything in an embedded [redb](https://github.com/cberner/redb)
+database.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+The binary is produced at `target/release/picosched`.
+
+## Run
+
+```sh
+./target/release/picosched
+```
+
+On startup it prints the socket and database paths:
+
+```
+picosched listening on /tmp/picosched.sock (db: picosched.redb)
+```
+
+### Configuration
+
+Both paths are configurable via environment variables:
+
+| Variable            | Default                 | Description                         |
+| ------------------- | ----------------------- | ----------------------------------- |
+| `PICOSCHED_SOCKET`  | `/tmp/picosched.sock`   | Unix socket the server listens on   |
+| `PICOSCHED_DB`      | `picosched.redb`        | Path to the redb database file      |
+
+```sh
+PICOSCHED_SOCKET=/run/picosched.sock PICOSCHED_DB=/var/lib/picosched.redb \
+  ./target/release/picosched
+```
+
+## API
+
+The server speaks HTTP over the Unix socket. The examples below use
+`curl --unix-socket`. All request and response bodies are JSON.
+
+### Submit a job
+
+Runs the given bash command and returns a generated job id (uuid4).
+
+```sh
+curl --unix-socket /tmp/picosched.sock -X POST http://localhost/jobs \
+  -d '{"command":"echo hello && sleep 1"}'
+```
+
+```json
+{ "id": "a38d8c15-33fb-42d1-bd00-4210ace78f7d" }
+```
+
+### Get job status
+
+```sh
+curl --unix-socket /tmp/picosched.sock \
+  http://localhost/jobs/a38d8c15-33fb-42d1-bd00-4210ace78f7d
+```
+
+```json
+{
+  "id": "a38d8c15-33fb-42d1-bd00-4210ace78f7d",
+  "command": "echo hello && sleep 1",
+  "status": "completed"
+}
+```
+
+Returns `404` if the id is unknown.
+
+### List jobs
+
+```sh
+curl --unix-socket /tmp/picosched.sock http://localhost/jobs
+```
+
+```json
+[
+  {
+    "id": "2f86284a-0dde-4f51-aa81-de20582b57ae",
+    "command": "exit 3",
+    "status": "failed (exit 3)"
+  },
+  {
+    "id": "a38d8c15-33fb-42d1-bd00-4210ace78f7d",
+    "command": "echo hello && sleep 1",
+    "status": "completed"
+  }
+]
+```
+
+## Job statuses
+
+A job moves through the following statuses:
+
+| Status             | Meaning                                         |
+| ------------------ | ----------------------------------------------- |
+| `pending`          | Accepted, not yet started                       |
+| `running`          | Command is executing                            |
+| `completed`        | Command exited with code 0                      |
+| `failed (exit N)`  | Command exited with non-zero code `N`           |
+| `failed (signal)`  | Command was terminated by a signal              |
+| `failed (spawn error: ...)` | Command could not be started           |
+
+Jobs are stored durably, so statuses survive a server restart (a job that was
+still `running` when the server stopped will remain in that state).
