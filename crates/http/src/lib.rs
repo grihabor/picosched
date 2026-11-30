@@ -18,14 +18,29 @@ pub struct Request {
 pub struct Response {
     pub status: u16,
     pub reason: &'static str,
-    pub body: String,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
 }
 
 impl Response {
+    /// A JSON response. A trailing newline is appended for terminal-friendliness.
     pub fn json(status: u16, reason: &'static str, body: String) -> Self {
+        let mut body = body.into_bytes();
+        body.push(b'\n');
         Response {
             status,
             reason,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    /// A raw text/plain response. The body is sent verbatim (binary-safe).
+    pub fn text(status: u16, reason: &'static str, body: Vec<u8>) -> Self {
+        Response {
+            status,
+            reason,
+            content_type: "text/plain; charset=utf-8",
             body,
         }
     }
@@ -139,16 +154,14 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn write_response(stream: &mut UnixStream, resp: &Response) -> std::io::Result<()> {
-    // Append a trailing newline so responses are terminal-friendly.
-    let mut body = resp.body.clone().into_bytes();
-    body.push(b'\n');
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
         resp.reason,
-        body.len()
+        resp.content_type,
+        resp.body.len()
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&body)?;
+    stream.write_all(&resp.body)?;
     stream.flush()
 }

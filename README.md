@@ -29,15 +29,20 @@ picosched listening on /tmp/picosched.sock (db: picosched.redb)
 
 Both paths are configurable via environment variables:
 
-| Variable            | Default                 | Description                         |
-| ------------------- | ----------------------- | ----------------------------------- |
-| `PICOSCHED_SOCKET`  | `/tmp/picosched.sock`   | Unix socket the server listens on   |
-| `PICOSCHED_DB`      | `picosched.redb`        | Path to the redb database file      |
+| Variable            | Default                 | Description                                   |
+| ------------------- | ----------------------- | --------------------------------------------- |
+| `PICOSCHED_SOCKET`  | `/tmp/picosched.sock`   | Unix socket the server listens on             |
+| `PICOSCHED_DB`      | `picosched.redb`        | Path to the redb database file                |
+| `PICOSCHED_STORAGE` | `storage`               | Directory holding per-job stdout/stderr files |
 
 ```sh
 PICOSCHED_SOCKET=/run/picosched.sock PICOSCHED_DB=/var/lib/picosched.redb \
+  PICOSCHED_STORAGE=/var/lib/picosched \
   ./target/release/picosched
 ```
+
+Each job's output is written to `<PICOSCHED_STORAGE>/<id>.stdout` and
+`<id>.stderr` as it runs.
 
 ## API
 
@@ -94,6 +99,27 @@ curl --unix-socket /tmp/picosched.sock http://localhost/jobs
   }
 ]
 ```
+
+### Get job output
+
+Returns the job's captured `stdout` (or `stderr`) as raw `text/plain`. Output is
+streamed to disk as the job runs, so these endpoints reflect whatever has been
+produced so far — you can poll them while the job is still `running`.
+
+```sh
+curl --unix-socket /tmp/picosched.sock \
+  http://localhost/jobs/a38d8c15-33fb-42d1-bd00-4210ace78f7d/stdout
+
+curl --unix-socket /tmp/picosched.sock \
+  http://localhost/jobs/a38d8c15-33fb-42d1-bd00-4210ace78f7d/stderr
+```
+
+```
+hello
+```
+
+Returns `404` if the id is unknown, and an empty body if nothing has been
+written yet.
 
 ## Job statuses
 
