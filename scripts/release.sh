@@ -7,7 +7,7 @@
 #
 # The release tag is taken from the git tag on the current commit. The script
 # fails if the current commit has no tag, or if the tag does not match
-# "v<version>" where <version> is read from the workspace Cargo.toml.
+# "<version>" as read from the workspace Cargo.toml.
 # The release is created if it does not already exist.
 #
 # Requirements: cargo, git, gh (authenticated via `gh auth login`).
@@ -29,7 +29,7 @@ if [[ -z "${VERSION}" ]]; then
   exit 1
 fi
 
-TAG="v${VERSION}"
+TAG="${VERSION}"
 
 # Require a git tag on the current commit.
 TAGS_AT_HEAD="$(git tag --points-at HEAD)"

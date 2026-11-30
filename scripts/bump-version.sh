@@ -8,7 +8,7 @@
 # Usage:
 #   scripts/bump-version.sh
 #
-# This edits Cargo.toml in place, creates a commit, and tags it "v<new>".
+# This edits Cargo.toml in place, creates a commit, and tags it "<new>".
 #
 # Requirements: git. The working tree must be clean.
 
@@ -41,7 +41,7 @@ fi
 MINOR="${BASH_REMATCH[1]}"
 NEW="0.$((MINOR + 1)).0"
 
-NEW_TAG="v${NEW}"
+NEW_TAG="${NEW}"
 
 # Fail early if the target tag already exists.
 if git rev-parse -q --verify "refs/tags/${NEW_TAG}" >/dev/null; then
