@@ -139,7 +139,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn write_response(stream: &mut UnixStream, resp: &Response) -> std::io::Result<()> {
-    let body = resp.body.as_bytes();
+    // Append a trailing newline so responses are terminal-friendly.
+    let mut body = resp.body.clone().into_bytes();
+    body.push(b'\n');
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
@@ -147,6 +149,6 @@ fn write_response(stream: &mut UnixStream, resp: &Response) -> std::io::Result<(
         body.len()
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&body)?;
     stream.flush()
 }
